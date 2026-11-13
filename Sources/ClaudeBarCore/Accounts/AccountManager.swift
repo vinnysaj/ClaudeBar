@@ -36,7 +36,6 @@ actor AccountManager {
     /// Usage is refetched per account at most every `settings.refreshInterval`
     /// — including across restarts, since fetch times persist with the cache.
     private var settings: UsageSettings
-    private var lastManualSwitchAt: Date?
     /// Whether Claude Code on this machine was running Fable work at the last
     /// check. Auto-switching follows the Fable limit only while it is.
     private var fableInUse = false
@@ -274,6 +273,7 @@ actor AccountManager {
             else { continue }
             self.logger.info("Adopting externally-switched account \(account.email, privacy: .private)")
             self.state.activeAccountUuid = account.id
+            self.state.handPick = HandPick(accountId: account.id, at: Date())
             self.errorBanner = nil
             self.saveState()
             return
@@ -493,10 +493,11 @@ actor AccountManager {
         self.errorBanner = nil
         switch trigger {
         case .user:
-            self.lastManualSwitchAt = Date()
+            self.state.handPick = HandPick(accountId: target, at: Date())
             self.infoBanner = Banner(kind: .info, message: "Switched to \(email).")
             self.infoBannerExpiresAt = Date().addingTimeInterval(2 * 60)
         case .automatic(let reason):
+            self.state.handPick = nil
             self.infoBanner = Banner(
                 kind: .info,
                 message: "Switched to \(email) automatically: \(previousEmail ?? "the previous account") \(reason).")
@@ -633,7 +634,8 @@ actor AccountManager {
     }
 
     /// Moves the live login off an account that is at, or racing toward, its
-    /// limits. Runs after every usage refresh; the planner decides.
+    /// limits, or onto one whose weekly room runs out sooner. Runs after every
+    /// usage refresh; the planner decides.
     func autoSwitchIfNeeded() async {
         guard self.settings.autoSwitchEnabled else { return }
         var decision = self.switchDecision(now: Date())
@@ -684,7 +686,7 @@ actor AccountManager {
             settings: self.settings,
             activePace: self.state.activeAccountUuid.flatMap { self.history.currentPace(for: $0, at: now) },
             fableInUse: self.fableInUse,
-            lastManualSwitchAt: self.lastManualSwitchAt,
+            handPickedAt: self.state.handPick.flatMap { $0.accountId == self.state.activeAccountUuid ? $0.at : nil },
             now: now)
     }
 

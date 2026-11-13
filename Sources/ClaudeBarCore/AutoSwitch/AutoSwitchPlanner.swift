@@ -22,8 +22,14 @@ public enum AutoSwitchPlanner {
     /// sessions over on a cold prompt cache, so landing somewhere that fills up
     /// soon costs usage as well as a second switch.
     public static let comfortableSessionRoom: Double = 20
-    /// After a switch the user made by hand, leave their choice alone this long.
+    /// After a switch the user made by hand, leave their choice alone this long
+    /// even at a limit.
     public static let manualSwitchGrace: TimeInterval = 5 * 60
+    /// How much sooner another account's week has to reset before the login
+    /// moves there from an active account with room. Reset times drift by
+    /// seconds between fetches, and capacity expiring within the same hour
+    /// gains nothing from a move that starts running sessions on a cold cache.
+    public static let rebalanceLead: TimeInterval = 60 * 60
     /// Fastest the active account is re-polled while its usage climbs.
     public static let fastestRefresh: TimeInterval = 60
     /// How often the app checks whether any account is due a refresh, so how
@@ -142,23 +148,51 @@ public enum AutoSwitchPlanner {
         return nil
     }
 
+    /// Whether work should move to `best`, the top-ranked candidate, from an
+    /// active account that still has room: weekly room that expires first is the
+    /// least valuable to hoard, so the account whose week resets first carries
+    /// the work. `best` needs comfortable session room, or the login would be
+    /// back within the session; and while Fable work runs here, it needs Fable
+    /// room if the active account has some.
+    public static func isWorthMoving(to best: Candidate, from active: Candidate, fableInUse: Bool) -> Bool {
+        guard best.room(.session) >= Self.comfortableSessionRoom,
+              !(fableInUse && active.hasFableRoom && !best.hasFableRoom)
+        else { return false }
+        let bestReset = best.weeklyResetsAt ?? .distantFuture
+        let activeReset = active.weeklyResetsAt ?? .distantFuture
+        return bestReset.addingTimeInterval(Self.rebalanceLead) <= activeReset
+    }
+
+    /// Whether the user's choice of the active account still stands: they put
+    /// the login there by hand at `handPickedAt`, and its weekly window hasn't
+    /// reset since, so the figures they chose it against still hold.
+    public static func isHeldByHand(_ active: Candidate, handPickedAt: Date?) -> Bool {
+        guard let handPickedAt else { return false }
+        guard let resetsAt = active.weeklyResetsAt else { return true }
+        return resetsAt.addingTimeInterval(-Self.weeklyWindow) <= handPickedAt
+    }
+
+    /// `handPickedAt` is when the user put the login on the active account by
+    /// hand; nil when auto-switching put it there.
     public static func decide(
         displays: [AccountDisplay],
         settings: UsageSettings,
         activePace: CurrentPace?,
         fableInUse: Bool,
-        lastManualSwitchAt: Date?,
+        handPickedAt: Date?,
         now: Date) -> Decision
     {
         guard settings.autoSwitchEnabled,
               let activeDisplay = displays.first(where: \.isActive),
               activeDisplay.usage != nil
         else { return .stay }
-        if let lastManualSwitchAt, now.timeIntervalSince(lastManualSwitchAt) < Self.manualSwitchGrace {
+        if let handPickedAt, now.timeIntervalSince(handPickedAt) < Self.manualSwitchGrace {
             return .stay
         }
 
         let active = Candidate(display: activeDisplay, now: now)
+        let best = Self.rankedCandidates(displays, fableInUse: fableInUse, now: now).first
+            .map { Candidate(display: $0, now: now) }
         // A switch only happens at a check, so anything that would cross a limit
         // before the check after this one has to move now.
         let lookahead = Self.activeRefreshInterval(
@@ -166,12 +200,16 @@ public enum AutoSwitchPlanner {
             + Self.pollingTick
         guard let reason = Self.reliefReason(
             for: active, pace: activePace, fableInUse: fableInUse, lookahead: lookahead)
-        else { return .stay }
+        else {
+            guard let best,
+                  !Self.isHeldByHand(active, handPickedAt: handPickedAt),
+                  Self.isWorthMoving(to: best, from: active, fableInUse: fableInUse)
+            else { return .stay }
+            return .switchTo(accountId: best.id, reason: .weeklyResetsLater)
+        }
         // Fable room ranks first, so if the best has none, no account has any,
         // and moving for Fable's sake would gain nothing.
-        guard let best = Self.rankedCandidates(displays, fableInUse: fableInUse, now: now).first,
-              reason.window != .fable || Candidate(display: best, now: now).hasFableRoom
-        else {
+        guard let best, reason.window != .fable || best.hasFableRoom else {
             return .noCandidate(reason: reason)
         }
         return .switchTo(accountId: best.id, reason: reason)

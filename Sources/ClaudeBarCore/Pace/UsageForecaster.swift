@@ -175,12 +175,18 @@ public enum UsageForecaster {
         }
 
         private func accountForWork() -> Int? {
-            if let activeIndex, self.accounts[activeIndex].canWork { return activeIndex }
-            guard self.switchesAccounts else { return nil }
+            let workingIndex = self.activeIndex.flatMap { self.accounts[$0].canWork ? $0 : nil }
+            guard self.switchesAccounts else { return workingIndex }
             let candidates = self.accounts.indices
                 .filter { $0 != self.activeIndex }
                 .map { self.accounts[$0].candidate }
-            guard let best = AutoSwitchPlanner.rank(candidates, fableInUse: false).first else { return nil }
+            guard let best = AutoSwitchPlanner.rank(candidates, fableInUse: false).first else { return workingIndex }
+            if let workingIndex,
+               !AutoSwitchPlanner.isWorthMoving(
+                   to: best, from: self.accounts[workingIndex].candidate, fableInUse: false)
+            {
+                return workingIndex
+            }
             return self.accounts.firstIndex { $0.id == best.id }
         }
     }

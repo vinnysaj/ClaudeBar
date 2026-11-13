@@ -173,8 +173,17 @@ public struct AccountLimits: Sendable, Codable, Equatable {
 public struct AccountsState: Sendable, Codable {
     public var accounts: [Account]
     public var activeAccountUuid: String?
+    /// The account the user last put the login on by hand, in ClaudeBar or by
+    /// running claude and /login. Auto-switching leaves that choice alone until
+    /// the account needs relief or its weekly window resets.
+    public var handPick: HandPick?
 
     public static let empty = AccountsState(accounts: [], activeAccountUuid: nil)
+}
+
+public struct HandPick: Sendable, Codable, Equatable {
+    public let accountId: String
+    public let at: Date
 }
 
 public struct AccountUsage: Sendable, Codable {
@@ -274,12 +283,15 @@ public enum SwitchReason: Sendable, Equatable, CustomStringConvertible {
     case weeklyClimbing(percent: Int, limit: Int)
     case fableAtLimit(percent: Int, limit: Int)
     case fableClimbing(percent: Int, limit: Int)
+    /// Room left, but another account's weekly room runs out sooner.
+    case weeklyResetsLater
 
-    /// The window at or nearing its limit.
+    /// The window at or nearing its limit, or for `weeklyResetsLater`, the one
+    /// whose reset decided it.
     public var window: UsageWindow {
         switch self {
         case .sessionAtLimit, .sessionClimbing: return .session
-        case .weeklyAtLimit, .weeklyClimbing: return .weekly
+        case .weeklyAtLimit, .weeklyClimbing, .weeklyResetsLater: return .weekly
         case .fableAtLimit, .fableClimbing: return .fable
         }
     }
@@ -292,6 +304,8 @@ public enum SwitchReason: Sendable, Equatable, CustomStringConvertible {
         case .fable: "Fable"
         }
         switch self {
+        case .weeklyResetsLater:
+            return "resets its week later, so its room can wait"
         case .sessionAtLimit(let percent, let limit), .weeklyAtLimit(let percent, let limit),
              .fableAtLimit(let percent, let limit):
             return "reached its \(limit)% \(name) limit (at \(percent)%)"

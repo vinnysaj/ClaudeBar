@@ -188,14 +188,14 @@ struct AutoSwitchDecisionTests {
         settings: UsageSettings = UsageFixture.settings(),
         activePace: CurrentPace? = nil,
         fableInUse: Bool = false,
-        lastManualSwitchAt: Date? = nil) -> AutoSwitchPlanner.Decision
+        handPickedAt: Date? = nil) -> AutoSwitchPlanner.Decision
     {
         AutoSwitchPlanner.decide(
             displays: displays,
             settings: settings,
             activePace: activePace,
             fableInUse: fableInUse,
-            lastManualSwitchAt: lastManualSwitchAt,
+            handPickedAt: handPickedAt,
             now: now)
     }
 
@@ -319,8 +319,10 @@ struct AutoSwitchDecisionTests {
     @Test("A session climbing slowly stays put")
     func slowClimbStays() {
         // Ten points to go at one a minute is ten minutes away, beyond the next check.
-        let displays = [UsageFixture.display(id: "active", sessionPercent: 80, isActive: true)]
-            + self.spares
+        let displays = [
+            UsageFixture.display(
+                id: "active", sessionPercent: 80, weeklyResetsAt: UsageFixture.daysFromNow(1), isActive: true),
+        ] + self.spares
         let decision = self.decide(
             displays, activePace: CurrentPace(sessionPerHour: 60, weeklyPerHour: nil, fablePerHour: nil))
         #expect(decision == .stay)
@@ -332,6 +334,7 @@ struct AutoSwitchDecisionTests {
             id: "active",
             sessionPercent: 100,
             sessionResetsAt: UsageFixture.minutesFromNow(-5),
+            weeklyResetsAt: UsageFixture.daysFromNow(1),
             isActive: true)
         #expect(self.decide([active] + self.spares) == .stay)
     }
@@ -350,7 +353,7 @@ struct AutoSwitchDecisionTests {
     func recentManualSwitchStays() {
         let displays = [UsageFixture.display(id: "active", sessionPercent: 95, isActive: true)]
             + self.spares
-        let decision = self.decide(displays, lastManualSwitchAt: UsageFixture.minutesFromNow(-2))
+        let decision = self.decide(displays, handPickedAt: UsageFixture.minutesFromNow(-2))
         #expect(decision == .stay)
     }
 
@@ -360,8 +363,118 @@ struct AutoSwitchDecisionTests {
             + self.spares
         let elapsed = now.addingTimeInterval(-AutoSwitchPlanner.manualSwitchGrace)
         #expect(
-            self.decide(displays, lastManualSwitchAt: elapsed)
+            self.decide(displays, handPickedAt: elapsed)
                 == .switchTo(accountId: "sooner", reason: .sessionAtLimit(percent: 95, limit: 90)))
+    }
+}
+
+@Suite("Moving to weekly room that expires sooner")
+struct AutoSwitchRebalanceTests {
+    private func decide(
+        _ displays: [AccountDisplay], fableInUse: Bool = false, handPickedAt: Date? = nil) -> AutoSwitchPlanner.Decision
+    {
+        AutoSwitchPlanner.decide(
+            displays: displays,
+            settings: UsageFixture.settings(),
+            activePace: nil,
+            fableInUse: fableInUse,
+            handPickedAt: handPickedAt,
+            now: now)
+    }
+
+    @Test(
+        "An active account with room hands the login to one whose week resets at least an hour sooner",
+        arguments: [(minutesSooner: 60.0, moves: true), (59, false)])
+    func soonerWeeklyResetTakesOver(minutesSooner: Double, moves: Bool) {
+        let activeReset = UsageFixture.daysFromNow(3)
+        let displays = [
+            UsageFixture.display(id: "active", weeklyResetsAt: activeReset, isActive: true),
+            UsageFixture.display(
+                id: "sooner", weeklyResetsAt: activeReset.addingTimeInterval(-minutesSooner * UsageFixture.minute)),
+        ]
+        #expect(self.decide(displays) == (moves ? .switchTo(accountId: "sooner", reason: .weeklyResetsLater) : .stay))
+    }
+
+    @Test(
+        "The sooner reset needs twenty points of session room to be worth leaving room behind for",
+        arguments: [(sessionPercent: 70, moves: true), (71, false)])
+    func soonerResetNeedsComfortableSessionRoom(sessionPercent: Int, moves: Bool) {
+        let displays = [
+            UsageFixture.display(id: "active", weeklyResetsAt: UsageFixture.daysFromNow(5), isActive: true),
+            UsageFixture.display(
+                id: "sooner", sessionPercent: sessionPercent, weeklyResetsAt: UsageFixture.daysFromNow(1)),
+        ]
+        #expect(self.decide(displays) == (moves ? .switchTo(accountId: "sooner", reason: .weeklyResetsLater) : .stay))
+    }
+
+    @Test(
+        "While Fable work runs here, an account with Fable room keeps the login from a sooner reset without any",
+        arguments: [(fableInUse: true, moves: false), (false, true)])
+    func fableRoomHoldsTheLoginWhileFableRuns(fableInUse: Bool, moves: Bool) {
+        let displays = [
+            UsageFixture.display(
+                id: "active",
+                sessionPercent: nil,
+                weeklyResetsAt: UsageFixture.daysFromNow(5),
+                fablePercent: 0,
+                isActive: true),
+            UsageFixture.display(
+                id: "fableSpent", sessionPercent: nil, weeklyResetsAt: UsageFixture.daysFromNow(1), fablePercent: 100),
+        ]
+        #expect(
+            self.decide(displays, fableInUse: fableInUse)
+                == (moves ? .switchTo(accountId: "fableSpent", reason: .weeklyResetsLater) : .stay))
+    }
+
+    @Test(
+        "An account picked by hand keeps the login, though another's week resets sooner, until its own week resets",
+        arguments: [
+            // Picked a day ago in a window opened four days ago: the choice stands.
+            (activeResetInDays: 3.0, moves: false),
+            // The window opened half a day ago, after the pick: the choice has lapsed.
+            (6.5, true),
+        ])
+    func handPickHoldsUntilItsWeekResets(activeResetInDays: Double, moves: Bool) {
+        let displays = [
+            UsageFixture.display(
+                id: "active", weeklyResetsAt: UsageFixture.daysFromNow(activeResetInDays), isActive: true),
+            UsageFixture.display(id: "sooner", weeklyResetsAt: UsageFixture.daysFromNow(2)),
+        ]
+        #expect(
+            self.decide(displays, handPickedAt: UsageFixture.daysFromNow(-1))
+                == (moves ? .switchTo(accountId: "sooner", reason: .weeklyResetsLater) : .stay))
+    }
+
+    @Test("The fleet forecast spends the weekly room that expires first before the active account's")
+    func fleetForecastMovesToTheSoonerReset() {
+        // Two points a work hour against a ninety-six limit is forty-eight hours of
+        // work a week. Moving first to "sooner" uses 24 hours of it before its
+        // reset, then "active" runs 24-72h and the fresh "sooner" 72-120h, leaving
+        // 120-144h unserved until "active" resets. Staying put would run out at 96h.
+        let pace = TypicalPace(sessionPerActiveHour: 0, weeklyPerActiveHour: 2, activeHours: 100)
+        let limits = AccountLimits(session: 90, weekly: 96, fable: 96)
+        func account(_ id: String, resetsInHours hours: Double) -> UsageForecaster.Account {
+            UsageForecaster.Account(
+                id: id,
+                sessionPercent: 0,
+                sessionResetsAt: nil,
+                weeklyPercent: 0,
+                weeklyResetsAt: UsageFixture.hoursFromNow(hours),
+                limits: limits,
+                pace: pace,
+                isAvailable: true,
+                displayOrder: 0)
+        }
+        let demand = DemandCurve(
+            activity: ActivityProfile(hourly: Array(repeating: 1, count: ActivityProfile.hoursPerWeek), observedHours: 0),
+            calendar: Calendar(identifier: .gregorian),
+            now: now,
+            currentIntensity: nil)
+        let forecast = UsageForecaster.fleet(
+            accounts: [account("active", resetsInHours: 144), account("sooner", resetsInHours: 24)],
+            activeId: "active",
+            demand: demand)
+        #expect(abs(forecast.shortfallHours - 24) < UsageForecaster.negligibleShortfallHours)
     }
 }
 
