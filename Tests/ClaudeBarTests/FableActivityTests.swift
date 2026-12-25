@@ -43,7 +43,7 @@ struct FableActivityTests {
             ], "claude-fable-5-1", "2026-11-12T19:00:02.000Z"),
         ])
     func latestRequestNamesTheNextModel(log: [String], model: String, at timestamp: String) throws {
-        let request = FableActivity.latestRequest(inLog: Substring(log.joined(separator: "\n")))
+        let request = FableActivity.latestRequest(inLog: Data(log.joined(separator: "\n").utf8))
         let expectedAt = try Date(timestamp, strategy: Date.ISO8601FormatStyle(includingFractionalSeconds: true))
         #expect(request == FableActivity.Request(model: model, at: expectedAt))
     }

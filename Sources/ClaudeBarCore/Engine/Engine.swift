@@ -242,7 +242,9 @@ public actor Engine {
             }
         }
 
-        var cost = await Task.detached { CostScanner.shared.scan(pricing: pricing) }.value
+        let tokens = await Task.detached { CostScanner.shared.scan() }.value
+        progressTask.cancel()
+        var cost = CostSnapshot(pricing: tokens, with: pricing)
         // A Claude model we can't price usually just means the feed has moved on
         // since we last read it, so pull it again and re-total against the newer
         // rates. A third-party model routed through the CLI never will appear in it,
@@ -251,9 +253,8 @@ public actor Engine {
            let refreshed = await PricingStore.shared.refetchForUnknownModel(),
            refreshed.version != pricing.version
         {
-            cost = await Task.detached { CostScanner.shared.scan(pricing: refreshed) }.value
+            cost = CostSnapshot(pricing: tokens, with: refreshed)
         }
-        progressTask.cancel()
         self.state.scanProgress = nil
         self.lastCostScanAt = Date()
 

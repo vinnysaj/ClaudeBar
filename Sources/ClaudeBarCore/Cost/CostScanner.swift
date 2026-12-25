@@ -1,4 +1,7 @@
 import Foundation
+#if canImport(os)
+import os
+#endif
 
 public struct ScanProgress: Sendable, Codable {
     public let scannedFiles: Int
@@ -14,6 +17,8 @@ public struct ScanProgress: Sendable, Codable {
 final class CostScanner: Sendable {
     static let shared = CostScanner()
 
+    fileprivate static let logger = Logger(subsystem: "net.vinnysaj.ClaudeBar", category: "cost")
+
     private let progressContinuation: AsyncStream<ScanProgress>.Continuation
     let progressStream: AsyncStream<ScanProgress>
 
@@ -27,230 +32,265 @@ final class CostScanner: Sendable {
         self.progressContinuation.yield(ScanProgress(scannedFiles: scanned, totalFiles: total, isComplete: isComplete))
     }
 
-    /// Walks the Claude Code logs and totals cost for today and the last 30 days,
-    /// with the last week hour by hour. Rates come from `pricing`; models it
-    /// doesn't cover land in the snapshot's `unpricedModels` with their tokens
-    /// counted but no cost attributed.
-    func scan(pricing: PricingTable) -> CostSnapshot {
-        let now = Date()
+    /// The tokens Claude Code logged over the last 30 days. Reads only what the
+    /// logs have gained since the last scan; the cache holds the rest.
+    func scan() -> LoggedTokens {
         let calendar = Calendar.current
-        let windowStart = CostSnapshot.windowStart(now: now, calendar: calendar)
+        let windowStart = CostSnapshot.windowStart(now: Date(), calendar: calendar)
+        let files = ClaudeCodeLogs.files(modifiedSince: windowStart)
 
-        var cache = CostCache.load(version: CostCache.version(pricing: pricing, timeZone: calendar.timeZone))
-        let allFiles = ClaudeCodeLogs.files(modifiedSince: windowStart)
+        var cache = CostCache.load(version: CostCache.version(timeZone: calendar.timeZone))
+        let paths = Set(files.map(\.path))
+        let cachedCount = cache.logs.count
+        cache.logs = cache.logs.filter { paths.contains($0.key) }
 
-        let totalFiles = allFiles.count
-        self.reportProgress(scanned: 0, total: totalFiles, isComplete: false)
-
-        var hoursByStart: [Date: HourlyUsage] = [:]
-        var seenMessageKeys: Set<String> = []
-        var touchedPaths: Set<String> = []
-
-        for (index, file) in allFiles.enumerated() {
-            let path = file.url.path
-            let mtimeMs = Int64(file.modifiedAt.timeIntervalSince1970 * 1000)
-            touchedPaths.insert(path)
-
-            let fileHours: [HourlyUsage]
-            let wasCached: Bool
-            if let cached = cache.files[path],
-               cached.mtimeMs == mtimeMs,
-               cached.size == file.size
-            {
-                fileHours = cached.hours
-                wasCached = true
-            } else {
-                fileHours = Self.parseFile(
-                    url: file.url,
-                    pricing: pricing,
-                    since: windowStart,
-                    calendar: calendar,
-                    seenKeys: &seenMessageKeys)
-                cache.files[path] = CachedFile(mtimeMs: mtimeMs, size: file.size, hours: fileHours)
-                wasCached = false
+        let grown = files.filter { $0.size != cache.logs[$0.path]?.readTo }
+        self.reportProgress(scanned: 0, total: grown.count, isComplete: false)
+        var seenMessages: Set<Int> = []
+        for (index, file) in grown.enumerated() {
+            do {
+                cache.logs[file.path] = try (cache.logs[file.path] ?? ScannedLog())
+                    .caughtUp(with: file, since: windowStart, calendar: calendar, seenMessages: &seenMessages)
+            } catch {
+                // Whatever was read of it before still counts; the next scan tries again.
+                Self.logger.error("Reading a session log failed: \(String(describing: error), privacy: .public)")
             }
-
-            for hour in fileHours {
-                hoursByStart[hour.start, default: HourlyUsage(start: hour.start, cost: 0, tokens: 0, unpricedModels: [])]
-                    .add(hour)
-            }
-
-            // Cached files go by quickly, so they report less often and leave
-            // the cache as it was.
-            if (index + 1) % (wasCached ? 200 : 50) == 0 || index == totalFiles - 1 {
-                self.reportProgress(scanned: index + 1, total: totalFiles, isComplete: false)
-                if !wasCached {
-                    cache.save()
-                }
+            if (index + 1) % 50 == 0 {
+                self.reportProgress(scanned: index + 1, total: grown.count, isComplete: false)
             }
         }
-
-        for path in cache.files.keys where !touchedPaths.contains(path) {
-            cache.files.removeValue(forKey: path)
+        if !grown.isEmpty || cache.logs.count != cachedCount {
+            cache.save()
         }
+        self.reportProgress(scanned: grown.count, total: grown.count, isComplete: true)
 
-        cache.save()
-        self.reportProgress(scanned: totalFiles, total: totalFiles, isComplete: true)
-
-        return CostSnapshot(summarizing: hoursByStart.values, now: now, calendar: calendar)
-    }
-
-    // MARK: - File parsing
-
-    /// The file's usage per local clock hour, from `since` on.
-    private static func parseFile(
-        url: URL,
-        pricing: PricingTable,
-        since: Date,
-        calendar: Calendar,
-        seenKeys: inout Set<String>) -> [HourlyUsage]
-    {
-        var hours: [Date: HourlyUsage] = [:]
-
-        guard let data = try? Data(contentsOf: url),
-              let content = String(data: data, encoding: .utf8)
-        else { return [] }
-
-        for line in content.split(separator: "\n", omittingEmptySubsequences: true) {
-            guard line.contains("\"type\":\"assistant\"") || line.contains("\"type\": \"assistant\"") else { continue }
-            guard line.contains("\"usage\"") else { continue }
-
-            guard let lineData = line.data(using: .utf8),
-                  let obj = (try? JSONSerialization.jsonObject(with: lineData)) as? [String: Any],
-                  let type = obj["type"] as? String,
-                  type == "assistant"
-            else { continue }
-
-            guard let timestamp = obj["timestamp"] as? String,
-                  let loggedAt = ClaudeCodeLogs.date(fromTimestamp: timestamp),
-                  loggedAt >= since,
-                  let hourStart = calendar.dateInterval(of: .hour, for: loggedAt)?.start
-            else { continue }
-
-            guard let message = obj["message"] as? [String: Any],
-                  let model = message["model"] as? String,
-                  let usage = message["usage"] as? [String: Any]
-            else { continue }
-
-            // Assistant messages Claude Code writes itself (error notices and the
-            // like) carry this in place of a model. Nothing reached the API.
-            if model == "<synthetic>" { continue }
-
-            let messageId = message["id"] as? String
-            let requestId = obj["requestId"] as? String
-            if let messageId, let requestId {
-                let key = "\(messageId):\(requestId)"
-                if seenKeys.contains(key) { continue }
-                seenKeys.insert(key)
-            }
-
-            let inputTokens = Self.intValue(usage["input_tokens"])
-            let outputTokens = Self.intValue(usage["output_tokens"])
-            let cacheReadTokens = Self.intValue(usage["cache_read_input_tokens"])
-            let cacheCreateTokens = Self.intValue(usage["cache_creation_input_tokens"])
-            // Cache creation splits into 5-minute (1.25x) and 1-hour (2x) TTLs at different rates.
-            // Tokens not explicitly tagged 1-hour (incl. older logs lacking the breakdown) bill at the 5m rate.
-            let cacheWrite1hTokens = Self.intValue((usage["cache_creation"] as? [String: Any])?["ephemeral_1h_input_tokens"])
-            let cacheWrite5mTokens = max(0, cacheCreateTokens - cacheWrite1hTokens)
-            let lineTokens = inputTokens + outputTokens + cacheReadTokens + cacheCreateTokens
-            if lineTokens == 0 { continue }
-
-            // Fast mode is recorded on usage.speed, not in the model string.
-            let isFast = (usage["speed"] as? String) == "fast"
-
-            var hour = hours[hourStart] ?? HourlyUsage(start: hourStart, cost: 0, tokens: 0, unpricedModels: [])
-            hour.tokens += lineTokens
-
-            if let modelPricing = pricing.pricing(for: model, isFast: isFast) {
-                hour.cost += Self.computeCost(
-                    pricing: modelPricing,
-                    inputTokens: inputTokens,
-                    outputTokens: outputTokens,
-                    cacheReadTokens: cacheReadTokens,
-                    cacheWrite5mTokens: cacheWrite5mTokens,
-                    cacheWrite1hTokens: cacheWrite1hTokens)
-            } else {
-                // Count the tokens but attribute no cost, and name the model so the
-                // UI can say the total is short rather than passing it off as whole.
-                let name = PricingTable.normalizeModelName(model)
-                if !hour.unpricedModels.contains(name) {
-                    hour.unpricedModels.append(name)
-                }
-            }
-
-            hours[hourStart] = hour
-        }
-
-        return hours.values.sorted { $0.start < $1.start }
-    }
-
-    // MARK: - Pricing
-
-    private static func computeCost(
-        pricing: ModelPricing,
-        inputTokens: Int,
-        outputTokens: Int,
-        cacheReadTokens: Int,
-        cacheWrite5mTokens: Int,
-        cacheWrite1hTokens: Int) -> Double
-    {
-        let perToken = 1.0 / 1_000_000
-        return Double(inputTokens) * pricing.input * perToken
-            + Double(outputTokens) * pricing.output * perToken
-            + Double(cacheWrite5mTokens) * pricing.cacheWrite5m * perToken
-            + Double(cacheWrite1hTokens) * pricing.cacheWrite1h * perToken
-            + Double(cacheReadTokens) * pricing.cacheRead * perToken
-    }
-
-    // MARK: - Helpers
-
-    private static func intValue(_ value: Any?) -> Int {
-        if let number = value as? NSNumber { return number.intValue }
-        return 0
+        return cache.logs.values.reduce(into: LoggedTokens()) { $0.add($1.tokens) }
     }
 }
 
-// MARK: - Cache types
+// MARK: - Tokens
 
-struct CachedFile: Codable {
-    let mtimeMs: Int64
-    let size: Int64
-    let hours: [HourlyUsage]
+/// Tokens by the hour and model they were logged under. Held rather than their
+/// cost so that new rates reprice them without reading the logs again.
+struct LoggedTokens: Codable, Equatable {
+    struct Source: Codable, Hashable {
+        /// Where the local clock hour starts in the time zone the logs were scanned in.
+        let hour: Date
+        /// The model as the log names it.
+        let model: String
+        let isFast: Bool
+
+        private enum CodingKeys: String, CodingKey {
+            case hour = "h"
+            case model = "m"
+            case isFast = "f"
+        }
+    }
+
+    private(set) var countsBySource: [Source: TokenCounts] = [:]
+
+    mutating func add(_ counts: TokenCounts, from source: Source) {
+        self.countsBySource[source, default: TokenCounts()].add(counts)
+    }
+
+    mutating func add(_ other: LoggedTokens) {
+        for (source, counts) in other.countsBySource {
+            self.add(counts, from: source)
+        }
+    }
+
+    mutating func removeHours(before start: Date) {
+        self.countsBySource = self.countsBySource.filter { $0.key.hour >= start }
+    }
 }
 
+/// Tokens split into the five tiers they're billed in.
+struct TokenCounts: Codable, Equatable {
+    var input = 0
+    var cacheWrite5m = 0
+    var cacheWrite1h = 0
+    var cacheRead = 0
+    var output = 0
+
+    var total: Int { self.input + self.cacheWrite5m + self.cacheWrite1h + self.cacheRead + self.output }
+
+    mutating func add(_ other: TokenCounts) {
+        self.input += other.input
+        self.cacheWrite5m += other.cacheWrite5m
+        self.cacheWrite1h += other.cacheWrite1h
+        self.cacheRead += other.cacheRead
+        self.output += other.output
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case input = "i"
+        case cacheWrite5m = "w5"
+        case cacheWrite1h = "w1"
+        case cacheRead = "r"
+        case output = "o"
+    }
+}
+
+// MARK: - Logs
+
+/// What has been read of one log so far.
+struct ScannedLog: Codable {
+    /// Where the last complete line read ends.
+    private(set) var readTo: Int64 = 0
+    /// The last message counted. Claude Code logs a message once per content
+    /// block, usage repeated, so its next line may be in the log's next stretch.
+    private var lastMessage: String?
+    private(set) var tokens = LoggedTokens()
+
+    private static let assistantType = Data(#""type":"assistant""#.utf8)
+
+    /// This log read on to its end, with hours before `start` dropped.
+    /// `seenMessages` spans the logs of one scan: a forked session starts with a
+    /// copy of its parent's messages.
+    func caughtUp(
+        with file: ClaudeCodeLogs.File, since start: Date, calendar: Calendar,
+        seenMessages: inout Set<Int>) throws -> ScannedLog
+    {
+        // A log that shrank was rewritten.
+        var log = file.size < self.readTo ? ScannedLog() : self
+        log.tokens.removeHours(before: start)
+
+        let decoder = JSONDecoder()
+        var unreadableLines = 0
+        log.readTo = try ClaudeCodeLogs.readLines(ofLogAt: file.path, from: log.readTo) { line in
+            guard line.range(of: Self.assistantType) != nil else { return }
+            do {
+                let reply = try decoder.decode(LoggedReply.self, from: line)
+                log.count(reply, since: start, calendar: calendar, seenMessages: &seenMessages)
+            } catch {
+                unreadableLines += 1
+            }
+        }
+        if unreadableLines > 0 {
+            CostScanner.logger.error("Skipped \(unreadableLines, privacy: .public) unreadable lines in a session log")
+        }
+        return log
+    }
+
+    private mutating func count(
+        _ reply: LoggedReply, since start: Date, calendar: Calendar, seenMessages: inout Set<Int>)
+    {
+        // Assistant messages Claude Code writes itself (error notices and the
+        // like) carry `<synthetic>` in place of a model. Nothing reached the API.
+        guard let model = reply.message.model, model != "<synthetic>",
+              let usage = reply.message.usage,
+              let loggedAt = ClaudeCodeLogs.date(fromTimestamp: reply.timestamp), loggedAt >= start,
+              let hour = calendar.dateInterval(of: .hour, for: loggedAt)?.start
+        else { return }
+
+        if let messageId = reply.message.id, let requestId = reply.requestId {
+            let message = "\(messageId):\(requestId)"
+            guard message != self.lastMessage else { return }
+            self.lastMessage = message
+            guard seenMessages.insert(message.hashValue).inserted else { return }
+        }
+
+        let counts = usage.counts
+        guard counts.total > 0 else { return }
+        self.tokens.add(counts, from: .init(hour: hour, model: model, isFast: usage.speed == "fast"))
+    }
+}
+
+/// The parts of a logged assistant message that say what it cost.
+private struct LoggedReply: Decodable {
+    let timestamp: String
+    let requestId: String?
+    let message: Message
+
+    struct Message: Decodable {
+        let id: String?
+        let model: String?
+        let usage: Usage?
+    }
+
+    struct Usage: Decodable {
+        let inputTokens: Int?
+        let outputTokens: Int?
+        let cacheReadTokens: Int?
+        let cacheWriteTokens: Int?
+        let cacheWritesByLifetime: CacheWrites?
+        /// Fast mode is recorded here, not in the model's name.
+        let speed: String?
+
+        var counts: TokenCounts {
+            // Cache writes bill by how long they last. Any not marked as lasting an
+            // hour, as in older logs without the breakdown, bill at the 5-minute rate.
+            let lastingAnHour = self.cacheWritesByLifetime?.oneHourTokens ?? 0
+            return TokenCounts(
+                input: self.inputTokens ?? 0,
+                cacheWrite5m: max(0, (self.cacheWriteTokens ?? 0) - lastingAnHour),
+                cacheWrite1h: lastingAnHour,
+                cacheRead: self.cacheReadTokens ?? 0,
+                output: self.outputTokens ?? 0)
+        }
+
+        private enum CodingKeys: String, CodingKey {
+            case inputTokens = "input_tokens"
+            case outputTokens = "output_tokens"
+            case cacheReadTokens = "cache_read_input_tokens"
+            case cacheWriteTokens = "cache_creation_input_tokens"
+            case cacheWritesByLifetime = "cache_creation"
+            case speed
+        }
+    }
+
+    struct CacheWrites: Decodable {
+        let oneHourTokens: Int?
+
+        private enum CodingKeys: String, CodingKey {
+            case oneHourTokens = "ephemeral_1h_input_tokens"
+        }
+    }
+}
+
+// MARK: - Cache
+
+/// What has been read of every log in the window, so a scan reads only what's new.
 struct CostCache: Codable {
     /// Bump when the shape of what's cached changes, so an old file is discarded
     /// rather than decoded into the new types.
-    private static let schemaVersion = 4
+    private static let schemaVersion = 5
 
-    /// Identifies the rates the cached costs were computed at and the time zone
-    /// their hours were cut in. Rates arriving over the network means this can't
-    /// be a constant we remember to bump: it is derived from the pricing itself,
-    /// so any change invalidates the cache.
-    static func version(pricing: PricingTable, timeZone: TimeZone) -> String {
-        "\(Self.schemaVersion):\(timeZone.identifier):\(pricing.version)"
+    /// The hours cached were cut in this time zone, so another one discards them.
+    static func version(timeZone: TimeZone) -> String {
+        "\(Self.schemaVersion):\(timeZone.identifier)"
     }
 
-    var version: String
-    var files: [String: CachedFile] = [:]
+    let version: String
+    /// By path.
+    var logs: [String: ScannedLog] = [:]
 
     private static var cacheURL: URL {
         AppPaths.caches.appendingPathComponent("cost-cache.json")
     }
 
     static func load(version: String) -> CostCache {
-        guard let data = try? Data(contentsOf: self.cacheURL),
-              let decoded = try? JSONDecoder().decode(CostCache.self, from: data),
-              decoded.version == version
-        else { return CostCache(version: version) }
-        return decoded
+        let url = Self.cacheURL
+        let empty = CostCache(version: version)
+        guard FileManager.default.fileExists(atPath: url.path) else { return empty }
+        do {
+            let cache = try JSONDecoder().decode(CostCache.self, from: Data(contentsOf: url))
+            return cache.version == version ? cache : empty
+        } catch {
+            // An earlier version's cache, usually; the logs still hold everything in it.
+            CostScanner.logger.notice("Cost cache unreadable, rescanning: \(String(describing: error), privacy: .public)")
+            return empty
+        }
     }
 
     func save() {
         let url = Self.cacheURL
-        let directory = url.deletingLastPathComponent()
-        try? FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
-        guard let data = try? JSONEncoder().encode(self) else { return }
-        try? data.write(to: url, options: .atomic)
+        do {
+            try FileManager.default.createDirectory(
+                at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
+            try JSONEncoder().encode(self).write(to: url, options: .atomic)
+        } catch {
+            CostScanner.logger.error("Saving the cost cache failed: \(String(describing: error), privacy: .public)")
+        }
     }
 }

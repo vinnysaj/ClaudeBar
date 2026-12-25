@@ -14,14 +14,22 @@ struct ModelPricing: Codable, Sendable {
     let cacheWrite1h: Double
     let cacheRead: Double
     let output: Double
+
+    func cost(of counts: TokenCounts) -> Double {
+        let perMillion = Double(counts.input) * self.input
+            + Double(counts.cacheWrite5m) * self.cacheWrite5m
+            + Double(counts.cacheWrite1h) * self.cacheWrite1h
+            + Double(counts.cacheRead) * self.cacheRead
+            + Double(counts.output) * self.output
+        return perMillion / 1_000_000
+    }
 }
 
 /// Every model ClaudeBar can price, keyed by normalized model name.
 struct PricingTable: Sendable, Codable {
     let rates: [String: ModelPricing]
     let fetchedAt: Date
-    /// Identifies this exact set of rates. `CostCache` keys its memoized per-day
-    /// costs on it, so a change upstream invalidates the cache on its own.
+    /// Identifies this exact set of rates, so a refetch shows whether any changed.
     let version: String
 
     init(rates: [String: ModelPricing], fetchedAt: Date) {
@@ -37,6 +45,33 @@ struct PricingTable: Sendable, Codable {
         // Models with no fast-mode premium bill at their standard rate.
         if isFast, let fast = Self.fastPricing[name] { return fast }
         return self.rates[name]
+    }
+
+    /// Cost and tokens per local clock hour. A model without rates has its tokens
+    /// counted but no cost, and is named in the hour's `unpricedModels` so the UI
+    /// can say the total is short rather than passing it off as whole.
+    func hourlyUsage(of tokens: LoggedTokens) -> [HourlyUsage] {
+        struct Variant: Hashable {
+            let model: String
+            let isFast: Bool
+        }
+        // Looking a model up normalizes its name, too slow to repeat for every hour.
+        var ratesByVariant: [Variant: ModelPricing?] = [:]
+        var hoursByStart: [Date: HourlyUsage] = [:]
+        for (source, counts) in tokens.countsBySource {
+            let variant = Variant(model: source.model, isFast: source.isFast)
+            let rates = ratesByVariant[variant] ?? self.pricing(for: source.model, isFast: source.isFast)
+            ratesByVariant[variant] = .some(rates)
+
+            let usage = HourlyUsage(
+                start: source.hour,
+                cost: rates?.cost(of: counts) ?? 0,
+                tokens: counts.total,
+                unpricedModels: rates == nil ? [Self.normalizeModelName(source.model)] : [])
+            hoursByStart[source.hour, default: HourlyUsage(start: source.hour, cost: 0, tokens: 0, unpricedModels: [])]
+                .add(usage)
+        }
+        return Array(hoursByStart.values)
     }
 
     // MARK: - Fast mode

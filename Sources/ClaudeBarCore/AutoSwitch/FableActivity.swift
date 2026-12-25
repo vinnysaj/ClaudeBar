@@ -20,6 +20,9 @@ enum FableActivity {
     /// it holds none: the last lines can be one large tool result.
     private static let tailSizes: [Int64] = [64 << 10, 1 << 20, 8 << 20]
 
+    private static let newline = UInt8(ascii: "\n")
+    private static let modelField = Data(#""model""#.utf8)
+
     struct Request: Equatable {
         let model: String
         let at: Date
@@ -27,12 +30,12 @@ enum FableActivity {
 
     static func isInUse(now: Date) -> Bool {
         let sessionOnFable = ClaudeCodeLogs.runningSessionLogs().contains { log in
-            Self.latestRequest(in: log).map { Self.isFable($0.model) } ?? false
+            autoreleasepool { Self.latestRequest(in: log) }.map { Self.isFable($0.model) } ?? false
         }
         if sessionOnFable { return true }
         let since = now.addingTimeInterval(-Self.recentWindow)
         return ClaudeCodeLogs.files(modifiedSince: since).contains { log in
-            guard let request = Self.latestRequest(in: log) else { return false }
+            guard let request = autoreleasepool(invoking: { Self.latestRequest(in: log) }) else { return false }
             return request.at >= since && Self.isFable(request.model)
         }
     }
@@ -51,10 +54,10 @@ enum FableActivity {
     /// the reply under the model that wrote it, or for a refusal, at a usage
     /// limit say, a notice of its own marked `<synthetic>` that names no model.
     /// Logs written before requests were logged have only the replies.
-    static func latestRequest(inLog log: Substring) -> Request? {
-        for line in log.split(separator: "\n").reversed() {
-            guard line.contains("\"model\""),
-                  let object = (try? JSONSerialization.jsonObject(with: Data(line.utf8))) as? [String: Any],
+    static func latestRequest(inLog log: Data) -> Request? {
+        for line in log.split(separator: Self.newline).reversed() {
+            guard line.range(of: Self.modelField) != nil,
+                  let object = (try? JSONSerialization.jsonObject(with: line)) as? [String: Any],
                   let timestamp = object["timestamp"] as? String,
                   let at = ClaudeCodeLogs.date(fromTimestamp: timestamp)
             else { continue }
@@ -70,18 +73,18 @@ enum FableActivity {
     }
 
     private static func latestRequest(in file: ClaudeCodeLogs.File) -> Request? {
-        guard let handle = try? FileHandle(forReadingFrom: file.url) else { return nil }
+        guard let handle = FileHandle(forReadingAtPath: file.path) else { return nil }
         defer { try? handle.close() }
         for tailSize in Self.tailSizes {
             let offset = max(0, file.size - tailSize)
             guard (try? handle.seek(toOffset: UInt64(offset))) != nil,
                   let data = try? handle.readToEnd()
             else { return nil }
-            var tail = Substring(String(decoding: data, as: UTF8.self))
+            var tail = data
             // Read from mid-file, the first line is cut short.
             if offset > 0 {
-                guard let newline = tail.firstIndex(of: "\n") else { continue }
-                tail = tail[tail.index(after: newline)...]
+                guard let newline = tail.firstIndex(of: Self.newline) else { continue }
+                tail = tail[(newline + 1)...]
             }
             if let request = Self.latestRequest(inLog: tail) { return request }
             if offset == 0 { return nil }

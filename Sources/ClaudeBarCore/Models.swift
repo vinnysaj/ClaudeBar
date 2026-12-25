@@ -69,6 +69,11 @@ extension CostSnapshot {
             hours: recentHours.sorted { $0.start < $1.start })
     }
 
+    /// Totals as of now over tokens scanned from the logs, at the rates in `table`.
+    init(pricing tokens: LoggedTokens, with table: PricingTable) {
+        self.init(summarizing: table.hourlyUsage(of: tokens), now: Date(), calendar: .current)
+    }
+
     /// Snapshots cached before hourly figures existed decode without them.
     public init(from decoder: Decoder) throws {
         let container = try decoder.container(keyedBy: CodingKeys.self)

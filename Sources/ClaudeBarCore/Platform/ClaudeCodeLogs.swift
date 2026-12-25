@@ -5,7 +5,9 @@ import Foundation
 /// appended to.
 enum ClaudeCodeLogs {
     struct File: Sendable {
-        let url: URL
+        /// A path, not a URL: each URL holds on to the file's cached metadata,
+        /// megabytes across the thousands of logs a scan lists.
+        let path: String
         let size: Int64
         let modifiedAt: Date
     }
@@ -16,6 +18,10 @@ enum ClaudeCodeLogs {
         let home = FileManager.default.homeDirectoryForCurrentUser
         return [home.appendingPathComponent(".config/claude"), home.appendingPathComponent(".claude")]
     }
+
+    /// Where Claude Code saves long tool output beside a session's log. It holds
+    /// no logs, and most of the files under `projects/`.
+    private static let toolResultsFolder = "tool-results"
 
     private static let fileKeys: Set<URLResourceKey> = [.isRegularFileKey, .fileSizeKey, .contentModificationDateKey]
 
@@ -31,12 +37,69 @@ enum ClaudeCodeLogs {
                 options: [.skipsHiddenFiles, .skipsPackageDescendants])
             else { continue }
 
-            for case let url as URL in enumerator where url.pathExtension.lowercased() == "jsonl" {
-                guard let file = Self.file(at: url), file.modifiedAt >= since else { continue }
-                files.append(file)
-            }
+            // Drained per entry: a tree of tens of thousands of files otherwise
+            // piles up tens of megabytes of URLs before the caller's pool drains.
+            while autoreleasepool(invoking: {
+                guard let url = enumerator.nextObject() as? URL else { return false }
+                if url.lastPathComponent == Self.toolResultsFolder {
+                    enumerator.skipDescendants()
+                } else if url.pathExtension.lowercased() == "jsonl",
+                          let file = Self.file(at: url), file.modifiedAt >= since
+                {
+                    files.append(file)
+                }
+                return true
+            }) {}
         }
         return files
+    }
+
+    /// Passes `body` each complete line of a log from `offset` on, without its
+    /// newline; the line is only valid during the call. Returns where the last
+    /// complete line ends, to carry on from as the log grows.
+    ///
+    /// Logs run to gigabytes. One buffer holds a stretch at a time, growing only
+    /// for a line longer than it: a new one per read would leave the allocator
+    /// holding hundreds of megabytes of freed ones.
+    static func readLines(ofLogAt path: String, from offset: Int64, _ body: (Data) -> Void) throws -> Int64 {
+        let descriptor = open(path, O_RDONLY)
+        guard descriptor >= 0 else { throw AppPaths.posixError() }
+        defer { close(descriptor) }
+        guard lseek(descriptor, off_t(offset), SEEK_SET) >= 0 else { throw AppPaths.posixError() }
+
+        var capacity = 1 << 18
+        var buffer = UnsafeMutableRawPointer.allocate(byteCount: capacity, alignment: 1)
+        defer { buffer.deallocate() }
+        var filled = 0
+        var end = offset
+        while true {
+            let count = read(descriptor, buffer + filled, capacity - filled)
+            guard count >= 0 else { throw AppPaths.posixError() }
+            guard count > 0 else { return end }
+
+            var lineStart = 0
+            var searchStart = filled
+            filled += count
+            autoreleasepool {
+                while let newline = memchr(buffer + searchStart, Int32(UInt8(ascii: "\n")), filled - searchStart) {
+                    let lineEnd = buffer.distance(to: newline)
+                    body(Data(bytesNoCopy: buffer + lineStart, count: lineEnd - lineStart, deallocator: .none))
+                    lineStart = lineEnd + 1
+                    searchStart = lineStart
+                }
+            }
+            end += Int64(lineStart)
+            filled -= lineStart
+            memmove(buffer, buffer + lineStart, filled)
+
+            if filled == capacity {
+                let larger = UnsafeMutableRawPointer.allocate(byteCount: capacity * 2, alignment: 1)
+                larger.copyMemory(from: buffer, byteCount: filled)
+                buffer.deallocate()
+                buffer = larger
+                capacity *= 2
+            }
+        }
     }
 
     /// The logs of the sessions running now. While a session runs, Claude Code
@@ -89,7 +152,7 @@ enum ClaudeCodeLogs {
               let size = values.fileSize, size > 0,
               let modifiedAt = values.contentModificationDate
         else { return nil }
-        return File(url: url, size: Int64(size), modifiedAt: modifiedAt)
+        return File(path: url.path, size: Int64(size), modifiedAt: modifiedAt)
     }
 
     private static let timestampWithFraction = Date.ISO8601FormatStyle(includingFractionalSeconds: true)
