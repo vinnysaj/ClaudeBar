@@ -24,12 +24,31 @@ enum HostedMenuItem {
     }
 
     /// A submenu whose only item is `content`: the panel that opens when the
-    /// parent row is hovered.
-    static func submenu<Content: View>(width: CGFloat, @ViewBuilder content: () -> Content) -> NSMenu {
-        let menu = NSMenu()
-        menu.autoenablesItems = false
-        menu.addItem(self.make(width: width, content: content))
-        return menu
+    /// parent row is hovered. Built when it first opens, since most never do.
+    static func submenu<Content: View>(width: CGFloat, @ViewBuilder content: @escaping () -> Content) -> NSMenu {
+        HoverPanelMenu { self.make(width: width, content: content) }
+    }
+}
+
+private final class HoverPanelMenu: NSMenu, NSMenuDelegate {
+    private let makeItem: @MainActor () -> NSMenuItem
+
+    init(makeItem: @escaping @MainActor () -> NSMenuItem) {
+        self.makeItem = makeItem
+        super.init(title: "")
+        self.autoenablesItems = false
+        self.delegate = self
+    }
+
+    @available(*, unavailable)
+    required init(coder: NSCoder) {
+        fatalError("init(coder:) is not supported")
+    }
+
+    func menuNeedsUpdate(_ menu: NSMenu) {
+        if self.items.isEmpty {
+            self.addItem(self.makeItem())
+        }
     }
 }
 

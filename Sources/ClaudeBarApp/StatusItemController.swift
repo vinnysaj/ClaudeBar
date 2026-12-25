@@ -12,9 +12,10 @@ final class StatusItemController: NSObject, NSMenuDelegate {
     private let onCheckForUpdates: (() -> Void)?
     private let hotKeys = HotKeyManager()
     private let model = PanelModel(usageSettings: UsageSettings.saved)
-    /// The accounts the menu's items were built for. Everything else updates
-    /// through `model` without touching the items.
+    /// The accounts the menu's items were built for, while it has any. Everything
+    /// else updates through `model` without touching the items.
     private var builtAccountIds: [String]?
+    private var isMenuOpen = false
     private var headerItem: NSMenuItem?
 
     init(onCheckForUpdates: (() -> Void)? = nil) {
@@ -30,7 +31,6 @@ final class StatusItemController: NSObject, NSMenuDelegate {
         self.model.launchAtLogin = SMAppService.mainApp.status == .enabled
 
         self.applyIcon()
-        self.rebuildMenuIfNeeded()
         self.observeTask = Task { [weak self] in
             for await state in await Engine.shared.updates() {
                 self?.apply(state)
@@ -111,6 +111,14 @@ final class StatusItemController: NSObject, NSMenuDelegate {
         })
     }
 
+    /// Lets the panel's views go while nobody can see them. Kept, they take several
+    /// times the memory of the rest of the app, and redraw on every refresh.
+    private func releaseMenuItems() {
+        self.menu.removeAllItems()
+        self.headerItem = nil
+        self.builtAccountIds = nil
+    }
+
     /// How the panel closes from the keyboard. NSMenu matches key equivalents
     /// against its items from inside the tracking loop, and selecting an item
     /// dismisses the menu — so the action itself has nothing to do. The hosting
@@ -160,7 +168,9 @@ final class StatusItemController: NSObject, NSMenuDelegate {
         }
 
         self.applyIcon()
-        self.rebuildMenuIfNeeded()
+        if self.isMenuOpen {
+            self.rebuildMenuIfNeeded()
+        }
         if pageArrived {
             self.presentSignInPage()
         }
@@ -264,8 +274,15 @@ final class StatusItemController: NSObject, NSMenuDelegate {
         alert.runModal()
     }
 
+    nonisolated func menuNeedsUpdate(_ menu: NSMenu) {
+        MainActor.assumeIsolated {
+            self.rebuildMenuIfNeeded()
+        }
+    }
+
     nonisolated func menuWillOpen(_ menu: NSMenu) {
         MainActor.assumeIsolated {
+            self.isMenuOpen = true
             self.hotKeys.suspend()
 
             self.model.launchAtLogin = SMAppService.mainApp.status == .enabled
@@ -275,7 +292,14 @@ final class StatusItemController: NSObject, NSMenuDelegate {
 
     nonisolated func menuDidClose(_ menu: NSMenu) {
         MainActor.assumeIsolated {
+            self.isMenuOpen = false
             self.hotKeys.resume()
+            // The menu can close from inside a click on one of its own views, so
+            // they go once that has finished, unless it has reopened by then.
+            DispatchQueue.main.async {
+                guard !self.isMenuOpen else { return }
+                self.releaseMenuItems()
+            }
         }
     }
 
