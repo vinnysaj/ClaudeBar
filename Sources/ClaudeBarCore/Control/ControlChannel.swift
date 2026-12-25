@@ -1,8 +1,13 @@
 import Foundation
 import NIOCore
+import NIOPosix
 
 /// A control connection: lines in and out, each one JSON value.
 typealias ControlChannel = NIOAsyncChannel<ByteBuffer, ByteBuffer>
+
+/// The one thread control connections run on. NIO's shared group starts one per
+/// core, far more than a local socket with a client or two needs.
+let controlEventLoop = MultiThreadedEventLoopGroup(numberOfThreads: 1)
 
 enum ControlFraming {
     /// Sets a freshly opened socket up to carry lines.

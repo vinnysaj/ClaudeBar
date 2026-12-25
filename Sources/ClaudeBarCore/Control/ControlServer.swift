@@ -68,7 +68,7 @@ public struct ControlServer: Sendable {
             // Left by a ClaudeBar that didn't shut down cleanly.
             try FileManager.default.removeItem(at: socket)
         }
-        let listener = try await ServerBootstrap(group: MultiThreadedEventLoopGroup.singleton)
+        let listener = try await ServerBootstrap(group: controlEventLoop)
             .bind(unixDomainSocketPath: socket.path) { channel in
                 ControlFraming.wrap(channel)
             }

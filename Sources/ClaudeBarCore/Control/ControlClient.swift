@@ -22,7 +22,7 @@ public enum ControlClient {
     {
         let channel: ControlChannel
         do {
-            channel = try await ClientBootstrap(group: MultiThreadedEventLoopGroup.singleton)
+            channel = try await ClientBootstrap(group: controlEventLoop)
                 .connect(unixDomainSocketPath: AppPaths.controlSocket.path) { channel in
                     ControlFraming.wrap(channel)
                 }
